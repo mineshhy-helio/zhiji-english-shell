@@ -24,7 +24,7 @@ permissions:
 env:
   APPLE_TEAM_ID: "4TA34XHZN5"
   PRODUCT_BUNDLE_IDENTIFIER: com.ybdc.app
-  MARKETING_VERSION: "1.1.0"
+  MARKETING_VERSION: "1.1.1"
   BUILD_NUMBER: "113"
   SCHEME: ZhiJiYingYu
   APP_URL: https://zhijiyy.com/
@@ -123,7 +123,7 @@ jobs:
           setstr() {
             "$PB" -c "Set :$1 $2" "$PLIST" 2>/dev/null || "$PB" -c "Add :$1 string $2" "$PLIST"
           }
-          setstr CFBundleShortVersionString "1.1.0"
+          setstr CFBundleShortVersionString "1.1.1"
           setstr CFBundleVersion "113"
           setstr CFBundleIdentifier "com.ybdc.app"
           setstr CFBundleIconName "AppIcon"
@@ -290,7 +290,7 @@ jobs:
             echo "  $1 = $actual"
           }
           check CFBundleIdentifier "com.ybdc.app"
-          check CFBundleShortVersionString "1.1.0"
+          check CFBundleShortVersionString "1.1.1"
           check CFBundleVersion "113"
           check CFBundleDisplayName "智记英语"
           echo "IPA payload verified."
@@ -301,8 +301,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TAG="ios-1.1.0-113"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "智记英语 iOS 1.1.0(113)" --notes "与安卓 App 内容一致（隐藏教材板块与教材选择入口）、麦克风权限修复、UA 带构建号，自动签名 IPA。"
+          TAG="ios-1.1.1-113"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "智记英语 iOS 1.1.1(113)" --notes "1.1.1：与安卓 App 内容一致（隐藏教材板块与教材选择入口）、麦克风/相机权限修复、UA 带构建号，自动签名 IPA。"
           gh release upload "$TAG" build/ios/ipa/*.ipa --clobber
           echo "IPA attached to draft release $TAG"
 
@@ -325,7 +325,17 @@ jobs:
           cp "$ASC_KEY_PATH" "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           echo "Uploading $(basename "$ipa") ($(stat -f%z "$ipa") bytes) to App Store Connect..."
-          xcrun altool --upload-app -f "$ipa" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" --verbose
+          set +e
+          out="$(xcrun altool --upload-app -f "$ipa" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" --verbose 2>&1)"
+          rc=$?
+          set -e
+          printf '%s\n' "$out" | tail -80
+          if [ "$rc" -ne 0 ] || printf '%s\n' "$out" | grep -q "UPLOAD FAILED\|Validation failed"; then
+            echo "::error::Upload to App Store Connect failed (altool exit $rc)"
+            exit 1
+          fi
+          printf '%s\n' "$out" | grep -q "No errors uploading" || { echo "::error::altool did not report success"; exit 1; }
+          echo "Upload to App Store Connect OK"
 
       - name: Revoke orphan development certificates created by CI
         if: always()
