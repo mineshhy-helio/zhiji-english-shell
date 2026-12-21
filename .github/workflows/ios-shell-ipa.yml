@@ -1,0 +1,316 @@
+name: build-ios-shell-ipa
+
+# 智记英语 iOS 原生 WKWebView 壳 —— App Store 自动签名出包
+# 架构与智学伴 App 一致：App 只是壳，功能全在 https://zhijiyy.com/ 网页，前端零改动。
+# 签名走 App Store Connect API 自动签名，不需要手动导入证书与描述文件。
+# 仓库 Secrets：ASC_KEY_ID / ASC_ISSUER_ID / ASC_API_KEY_BASE64
+# 手动触发：Actions -> build-ios-shell-ipa -> Run workflow（分支选 shell-ios-1.1.0）
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_method:
+        description: "IPA 导出方式"
+        required: true
+        default: app-store-connect
+        type: choice
+        options:
+          - app-store-connect
+          - release-testing
+
+permissions:
+  contents: read
+
+env:
+  APPLE_TEAM_ID: "4TA34XHZN5"
+  PRODUCT_BUNDLE_IDENTIFIER: com.ybdc.app
+  MARKETING_VERSION: "1.1.0"
+  BUILD_NUMBER: "113"
+  SCHEME: ZhiJiYingYu
+  APP_URL: https://zhijiyy.com/
+
+jobs:
+  ios_ipa:
+    # RELEASE_20261217：GitHub Actions artifact 存储配额已满（清理后也要 6-12 小时重算），
+    # 改用草稿 Release 附件交付 IPA；Release 附件不占 Actions artifact 配额。
+    permissions:
+      contents: write
+    # Apple 自 2026-04-28 起要求 Xcode 26 / iOS 26 SDK；macos-15 runner 上已验证可用。
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          # BSD sort 不支持 -V，用普通 sort；Xcode_26.x.app 字典序即版本序
+          xcode_app="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort | tail -1 || true)"
+          if [ -n "$xcode_app" ]; then
+            sudo xcode-select -s "$xcode_app/Contents/Developer"
+          fi
+          # 只调用一次 xcodebuild 并完整读取输出：Xcode 26 的 xcodebuild 遇到
+          # `| head -1` 这类提前关闭的管道会抛 NSFileHandleOperationException
+          # (Broken pipe) 并以 134 退出，在 pipefail 下会误判为 Xcode 选错。
+          version_output="$(xcodebuild -version)"
+          printf '%s\n' "$version_output"
+          sdk_ver="$(xcrun --sdk iphoneos --show-sdk-version)"
+          printf 'iOS SDK: %s\n' "$sdk_ver"
+          xcode_ver="$(printf '%s\n' "$version_output" | awk 'NR==1{print $2}')"
+          xcode_major="${xcode_ver%%.*}"
+          sdk_major="${sdk_ver%%.*}"
+          if [ "$xcode_major" -lt 26 ] || [ "$sdk_major" -lt 26 ]; then
+            echo "::error::App Store uploads require Xcode 26 / iOS 26 SDK; got Xcode $xcode_ver, SDK $sdk_ver"
+            exit 1
+          fi
+          echo "Verified Xcode $xcode_ver with iOS SDK $sdk_ver"
+
+      - name: Verify Apple signing secrets
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_API_KEY_BASE64: ${{ secrets.ASC_API_KEY_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_API_KEY_BASE64; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing repository secret: $name"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "请先在仓库 Settings -> Secrets and variables -> Actions 添加三个 Secret。"
+            exit 1
+          fi
+          echo "Apple signing secrets are configured."
+
+      - name: Show source tree
+        shell: bash
+        run: find . -maxdepth 4 -type f ! -path './.git/*' | sort | sed -n '1,60p'
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: ZhiJiYingYu
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          test -f ZhiJiYingYu.xcodeproj/project.pbxproj
+          # 防止 XcodeGen 静默忽略图标资源（曾因误用不存在的 resources 键导致
+          # IPA 里没有 Assets.car，App Store 会直接拒收）
+          grep -q "Assets.xcassets" ZhiJiYingYu.xcodeproj/project.pbxproj || {
+            echo "::error::Assets.xcassets 未加入 Xcode 工程，应用图标不会被编译"
+            exit 1
+          }
+          echo "Generated ZhiJiYingYu.xcodeproj (Assets.xcassets included)"
+
+      - name: Force Info.plist keys (version / bundle / icon / display name)
+        working-directory: ZhiJiYingYu
+        shell: bash
+        run: |
+          set -euo pipefail
+          PLIST="ZhiJiYingYu/Info.plist"
+          PB=/usr/libexec/PlistBuddy
+          setstr() {
+            "$PB" -c "Set :$1 $2" "$PLIST" 2>/dev/null || "$PB" -c "Add :$1 string $2" "$PLIST"
+          }
+          setstr CFBundleShortVersionString "1.1.0"
+          setstr CFBundleVersion "113"
+          setstr CFBundleIdentifier "com.ybdc.app"
+          setstr CFBundleIconName "AppIcon"
+          setstr MinimumOSVersion "14.0"
+          setstr CFBundleDisplayName "智记英语"
+          # 只改标量键，保留仓库 plist 里已完整的 ATS / UIBackgroundModes /
+          # UILaunchScreen / 方向 / ITSAppUsesNonExemptEncryption 等配置，
+          # 避免 Delete+Add 重建字典时丢键或写坏结构。
+          plutil -lint "$PLIST"
+          echo "=== Final Info.plist (key fields) ==="
+          "$PB" -c "Print" "$PLIST" | \
+            grep -E "CFBundle(ShortVersionString|Version|Identifier|DisplayName|IconName)|MinimumOSVersion|NSAllowsArbitraryLoadsInWebContent|UIBackgroundModes|UILaunchScreen|UISupportedInterface" | \
+            sed -n '1,30p' || true
+
+      - name: Verify icon assets
+        working-directory: ZhiJiYingYu
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          echo "Icon files: $(find Assets.xcassets/AppIcon.appiconset -name 'icon-*.png' | wc -l | tr -d ' ')"
+
+      - name: Prepare App Store Connect API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_API_KEY_BASE64: ${{ secrets.ASC_API_KEY_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/private_keys"
+          key_path="$RUNNER_TEMP/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_API_KEY_BASE64" | base64 -D > "$key_path"
+          chmod 600 "$key_path"
+          echo "ASC_KEY_PATH=$key_path" >> "$GITHUB_ENV"
+          test -s "$key_path"
+          echo "ASC API key prepared."
+
+      - name: Prepare temporary signing keychain
+        shell: bash
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/ios-signing.keychain-db"
+          password="$(openssl rand -base64 32)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          login_keychain="$(security login-keychain | tr -d '\"')"
+          security list-keychains -d user -s "$keychain" "$login_keychain"
+          security default-keychain -s "$keychain"
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          echo "SIGNING_KEYCHAIN_PASSWORD=$password" >> "$GITHUB_ENV"
+
+      - name: Archive signed iOS app
+        working-directory: ZhiJiYingYu
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/ZhiJiYingYu.xcarchive"
+          xcrun xcodebuild \
+            -project ZhiJiYingYu.xcodeproj \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$archive" \
+            -allowProvisioningUpdates \
+            -allowProvisioningDeviceRegistration \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            PRODUCT_BUNDLE_IDENTIFIER="$PRODUCT_BUNDLE_IDENTIFIER" \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            IPHONEOS_DEPLOYMENT_TARGET=14.0 \
+            INFOPLIST_FILE="ZhiJiYingYu/Info.plist" \
+            GENERATE_INFOPLIST_FILE=NO \
+            clean archive
+          echo "XCARCHIVE_PATH=$archive" >> "$GITHUB_ENV"
+          echo "=== Archive Info.plist ==="
+          /usr/libexec/PlistBuddy -c "Print" "$archive/Products/Applications/ZhiJiYingYu.app/Info.plist" | \
+            grep -E "CFBundle(ShortVersionString|Version|Identifier|DisplayName)" | \
+            sed -n '1,10p' || true
+
+      - name: Create ExportOptions.plist
+        env:
+          EXPORT_METHOD: ${{ github.event.inputs.export_method }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          plist="$RUNNER_TEMP/ExportOptions.plist"
+          cat > "$plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>stripSwiftSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$plist"
+          echo "EXPORT_OPTIONS_PATH=$plist" >> "$GITHUB_ENV"
+
+      - name: Export signed IPA
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ios/ipa
+          xcrun xcodebuild -exportArchive \
+            -archivePath "$XCARCHIVE_PATH" \
+            -exportPath build/ios/ipa \
+            -exportOptionsPlist "$EXPORT_OPTIONS_PATH" \
+            -allowProvisioningUpdates \
+            -allowProvisioningDeviceRegistration \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          find build/ios/ipa -maxdepth 1 -name '*.ipa' -print
+
+      - name: Verify IPA payload (icon / bundle / version / provisioning)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ipa="$(find build/ios/ipa -maxdepth 1 -name '*.ipa' -print -quit)"
+          test -n "$ipa"
+          echo "IPA: $ipa ($(stat -f%z "$ipa") bytes)"
+          unzip -l "$ipa" > "$RUNNER_TEMP/ipa_list.txt"
+          grep -q "Assets\.car" "$RUNNER_TEMP/ipa_list.txt" || {
+            echo "::error::IPA 缺少 Assets.car，应用图标未编译进包，App Store 会拒收"
+            exit 1
+          }
+          grep -q "embedded\.mobileprovision" "$RUNNER_TEMP/ipa_list.txt" || {
+            echo "::error::IPA 缺少 embedded.mobileprovision"
+            exit 1
+          }
+          grep -q "_CodeSignature/CodeResources" "$RUNNER_TEMP/ipa_list.txt" || {
+            echo "::error::IPA 缺少代码签名"
+            exit 1
+          }
+          unzip -p "$ipa" "Payload/*.app/Info.plist" > "$RUNNER_TEMP/ipa_info.plist"
+          PB=/usr/libexec/PlistBuddy
+          get() { "$PB" -c "Print :$1" "$RUNNER_TEMP/ipa_info.plist"; }
+          check() {
+            actual="$(get "$1" 2>/dev/null || true)"
+            if [ "$actual" != "$2" ]; then
+              echo "::error::$1 期望 '$2'，实际 '$actual'"
+              exit 1
+            fi
+            echo "  $1 = $actual"
+          }
+          check CFBundleIdentifier "com.ybdc.app"
+          check CFBundleShortVersionString "1.1.0"
+          check CFBundleVersion "113"
+          check CFBundleDisplayName "智记英语"
+          echo "IPA payload verified."
+
+      - name: Upload IPA to draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="ios-1.1.0-113"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "智记英语 iOS 1.1.0(113)" --notes "与安卓 App 内容一致（隐藏教材板块与教材选择入口）、麦克风权限修复、UA 带构建号，自动签名 IPA。"
+          gh release upload "$TAG" build/ios/ipa/*.ipa --clobber
+          echo "IPA attached to draft release $TAG"
+
+      - name: Clean up signing material
+        if: always()
+        shell: bash
+        run: |
+          rm -f "$ASC_KEY_PATH" || true
+          if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
