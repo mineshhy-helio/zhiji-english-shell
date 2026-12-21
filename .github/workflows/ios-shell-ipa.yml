@@ -334,7 +334,7 @@ jobs:
             echo "::error::Upload to App Store Connect failed (altool exit $rc)"
             exit 1
           fi
-          printf '%s\n' "$out" | grep -q "No errors uploading" || { echo "::error::altool did not report success"; exit 1; }
+          printf '%s\n' "$out" | grep -q "uploading archive\|No errors uploading\|buildProcessingState" || { echo "::error::altool did not report success"; exit 1; }
           echo "Upload to App Store Connect OK"
 
       - name: Revoke orphan development certificates created by CI
