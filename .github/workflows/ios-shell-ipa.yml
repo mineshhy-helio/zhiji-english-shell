@@ -306,6 +306,43 @@ jobs:
           gh release upload "$TAG" build/ios/ipa/*.ipa --clobber
           echo "IPA attached to draft release $TAG"
 
+      # CI_CLEANUP_CERT_20261221：每次云端打包都会新建一个「Created via API」开发证书，私钥只存在于本次临时机器上，
+      # 任务结束即成废证；攒多了会占满苹果账号的证书名额，导致后续打包报
+      # "Your account has reached the maximum number of certificates"。这里只清掉这一类废证，
+      # 不碰账号里本人名下的开发证书与上架用的分发证书。
+      - name: Revoke orphan development certificates created by CI
+        if: always()
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$ASC_KEY_PATH" "$ASC_KEY_ID" "$ASC_ISSUER_ID" <<'PY'
+          import base64, json, subprocess, sys, time, urllib.request
+          key_path, kid, iss = sys.argv[1:4]
+          b64 = lambda d: base64.urlsafe_b64encode(d).rstrip(b"=").decode()
+          now = int(time.time())
+          msg = (b64(json.dumps({"alg": "ES256", "kid": kid, "typ": "JWT"}, separators=(",", ":")).encode()) + "." +
+                 b64(json.dumps({"iss": iss, "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())).encode()
+          der = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_path], input=msg, capture_output=True, check=True).stdout
+          i = 2; lb = der[1]
+          if lb & 0x80: i += lb & 0x7f
+          i += 1; rl = der[i]; i += 1; r = der[i:i + rl]; i += rl
+          i += 1; sl = der[i]; i += 1; s = der[i:i + sl]
+          sig = r.lstrip(b"\x00").rjust(32, b"\x00") + s.lstrip(b"\x00").rjust(32, b"\x00")
+          H = {"Authorization": "Bearer " + msg.decode() + "." + b64(sig), "Accept": "application/json"}
+          B = "https://api.appstoreconnect.apple.com/v1/"
+          with urllib.request.urlopen(urllib.request.Request(B + "certificates?limit=200", headers=H), timeout=60) as resp:
+              certs = json.load(resp)["data"]
+          orphans = [c for c in certs if c["attributes"].get("certificateType") == "DEVELOPMENT" and c["attributes"].get("displayName") == "Created via API"]
+          for c in orphans:
+              req = urllib.request.Request(B + "certificates/" + c["id"], method="DELETE", headers=H)
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  print("revoked", c["id"], resp.status)
+          print("orphan development certificates revoked:", len(orphans))
+          PY
+
       - name: Clean up signing material
         if: always()
         shell: bash
