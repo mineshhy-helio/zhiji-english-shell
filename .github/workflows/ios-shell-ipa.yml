@@ -310,6 +310,23 @@ jobs:
       # 任务结束即成废证；攒多了会占满苹果账号的证书名额，导致后续打包报
       # "Your account has reached the maximum number of certificates"。这里只清掉这一类废证，
       # 不碰账号里本人名下的开发证书与上架用的分发证书。
+      # ASC_UPLOAD_20261221：把导出的 IPA 直接上传到 App Store Connect（走 ASC API Key，不需要 Mac / Transporter）。
+      # 上传后苹果要处理几分钟到几十分钟，构建出现在 1.1.0 版本下即可在后台选择并提交审核。
+      - name: Upload IPA to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ipa="$(find build/ios/ipa -maxdepth 1 -name '*.ipa' -print -quit)"
+          test -n "$ipa"
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          cp "$ASC_KEY_PATH" "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          chmod 600 "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          echo "Uploading $(basename "$ipa") ($(stat -f%z "$ipa") bytes) to App Store Connect..."
+          xcrun altool --upload-app -f "$ipa" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" --verbose
+
       - name: Revoke orphan development certificates created by CI
         if: always()
         env:
