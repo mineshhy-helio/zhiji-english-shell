@@ -1,0 +1,52 @@
+name: ZhiJiYingYu
+options:
+  bundleIdPrefix: com.ybdc
+  deploymentTarget:
+    iOS: "14.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    PRODUCT_BUNDLE_IDENTIFIER: com.ybdc.app
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "113"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: 4TA34XHZN5
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    INFOPLIST_FILE: ZhiJiYingYu/Info.plist
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+
+targets:
+  ZhiJiYingYu:
+    type: application
+    platform: iOS
+    # XcodeGen 没有 resources 键：.xcassets 必须列在 sources 里，
+    # 由 XcodeGen 自动识别为资源并加入 Copy Bundle Resources / actool 编译。
+    sources:
+      - ZhiJiYingYu
+      - Assets.xcassets
+    settings:
+      base:
+        PRODUCT_NAME: ZhiJiYingYu
+        PRODUCT_BUNDLE_IDENTIFIER: com.ybdc.app
+
+# 显式声明共享 scheme，确保 CI 的 -scheme ZhiJiYingYu 一定存在
+schemes:
+  ZhiJiYingYu:
+    build:
+      targets:
+        ZhiJiYingYu: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release
+
+# 不使用 info 段生成 plist：直接由 INFOPLIST_FILE 指向仓库内完整的
+# ZhiJiYingYu/Info.plist，避免 XcodeGen 重写时丢掉 NSAppTransportSecurity
+# / UIBackgroundModes(audio) / ITSAppUsesNonExemptEncryption 等自定义键。
